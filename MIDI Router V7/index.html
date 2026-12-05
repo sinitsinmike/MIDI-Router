@@ -258,6 +258,7 @@
       <button id="btnLoad" disabled>Load</button>
       <button id="btnSave" class="primary" disabled>Save</button>
       <button id="btnMidirt" disabled>Show MIDIRT</button>
+      <button id="btnBootsel" disabled>Режим прошивки (BOOTSEL)</button>
       <span id="status" class="status-neutral">Disconnected</span>
     </div>
   </div>
@@ -434,6 +435,7 @@ const el = (id) => document.getElementById(id);
 
 const state = {
   port: null,
+  enteringBootsel: false,
   reader: null,
   writer: null,
   readTask: null,
@@ -455,7 +457,8 @@ function setStatus(message, kind = "neutral") {
 function setConnectedUI(connected) {
   state.connected = connected;
 
-  el("btnConnect").disabled = connected;
+  el("btnConnect").disabled = connected || state.enteringBootsel;
+  el("btnBootsel").disabled = !connected;
   el("btnDisconnect").disabled = !connected;
   el("btnLoad").disabled = !connected;
   el("btnSave").disabled = !connected;
@@ -1295,7 +1298,7 @@ async function readLoop() {
       }
     }
   } catch (error) {
-    if (state.connected) {
+    if (state.connected && !state.enteringBootsel) {
       setStatus("Serial read failed: " + error.message, "error");
     }
   }
@@ -1336,6 +1339,64 @@ function readLine(timeoutMs = 5000) {
 
     state.pending.push(item);
   });
+}
+
+async function enterBootsel() {
+  const writer = state.writer;
+  if (!writer || state.pending.length) {
+    throw new Error("Дождитесь завершения обмена с роутером.");
+  }
+
+  state.enteringBootsel = true;
+  setConnectedUI(false);
+  setStatus("Перевод в BOOTSEL…");
+  const encoder = new TextEncoder();
+  const write = (text) => writer.write(encoder.encode(text));
+
+  try {
+    const deadline = Date.now() + 3000;
+    const waitForPrompt = async () => {
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error("MicroPython не ответил.");
+        }
+        const line = await readLine(remaining);
+        if (line.includes("raw REPL; CTRL-B to exit")) {
+          return;
+        }
+      }
+    };
+    await Promise.all([waitForPrompt(), write("\r\x03\x03\r\x01")]);
+
+    // BOOTSEL drops the CDC port as soon as the command executes.
+    const disconnected = state.readTask.then(() => true);
+    await write("import machine\nmachine.bootloader()\x04");
+    let timer;
+    try {
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), 5000);
+      });
+      if (!(await Promise.race([disconnected, timedOut]))) {
+        throw new Error("USB-порт остался подключён.");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    await disconnect();
+    setStatus("Скопируйте UF2 на диск RPI-RP2.", "ok");
+  } catch (error) {
+    try {
+      await write("\x02\x04");
+    } catch (_) {
+      // The port may already have disconnected.
+    }
+    await disconnect();
+    throw error;
+  } finally {
+    state.enteringBootsel = false;
+    setConnectedUI(false);
+  }
 }
 
 async function sendLine(text) {
@@ -1512,6 +1573,17 @@ el("btnConnect").addEventListener("click", async () => {
 
 el("btnDisconnect").addEventListener("click", async () => {
   await disconnect();
+});
+
+el("btnBootsel").addEventListener("click", async () => {
+  if (!confirm("Роутер перезагрузится в режим прошивки. Полный UF2 заменит сохранённые настройки. Продолжить?")) {
+    return;
+  }
+  try {
+    await enterBootsel();
+  } catch (error) {
+    setStatus("BOOTSEL: " + error.message + " Если появился диск RPI-RP2, скопируйте на него UF2.", "error");
+  }
 });
 
 el("btnLoad").addEventListener("click", async () => {
