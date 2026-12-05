@@ -436,6 +436,7 @@ const el = (id) => document.getElementById(id);
 const state = {
   port: null,
   enteringBootsel: false,
+  bootselOutput: "",
   reader: null,
   writer: null,
   readTask: null,
@@ -1281,9 +1282,12 @@ async function readLoop() {
       }
 
       if (result.value) {
-        state.rxBuf += decoder.decode(result.value, {
-          stream: true
-        });
+        const text = decoder.decode(result.value, { stream: true });
+        if (state.enteringBootsel) {
+          state.bootselOutput = (state.bootselOutput + text).slice(-4096);
+          continue;
+        }
+        state.rxBuf += text;
 
         let index;
 
@@ -1348,26 +1352,25 @@ async function enterBootsel() {
   }
 
   state.enteringBootsel = true;
+  state.bootselOutput = "";
   setConnectedUI(false);
   setStatus("Перевод в BOOTSEL…");
   const encoder = new TextEncoder();
   const write = (text) => writer.write(encoder.encode(text));
 
   try {
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await write("\r\x03\x03");
+    await delay(400);
+    await write("\r\x01");
+
     const deadline = Date.now() + 3000;
-    const waitForPrompt = async () => {
-      while (true) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error("MicroPython не ответил.");
-        }
-        const line = await readLine(remaining);
-        if (line.includes("raw REPL; CTRL-B to exit")) {
-          return;
-        }
+    while (!state.bootselOutput.includes("raw REPL; CTRL-B to exit")) {
+      if (Date.now() >= deadline) {
+        throw new Error("MicroPython не подтвердил вход в консоль.");
       }
-    };
-    await Promise.all([waitForPrompt(), write("\r\x03\x03\r\x01")]);
+      await delay(50);
+    }
 
     // BOOTSEL drops the CDC port as soon as the command executes.
     const disconnected = state.readTask.then(() => true);

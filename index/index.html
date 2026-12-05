@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MIDI Router v2.1</title>
+<title>MIDI Router V7</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -246,7 +246,7 @@
 <body>
 <main>
   <div class="panel">
-    <h1>MIDI Router v2.1</h1>
+    <h1>MIDI Router V7</h1>
     <div class="hint">
       WebSerial UI для Raspberry Pi Pico. USB Serial используется только для
       конфигурации; MIDI UART работает на 31250 baud внутри firmware.
@@ -258,6 +258,7 @@
       <button id="btnLoad" disabled>Load</button>
       <button id="btnSave" class="primary" disabled>Save</button>
       <button id="btnMidirt" disabled>Show MIDIRT</button>
+      <button id="btnBootsel" disabled>Режим прошивки (BOOTSEL)</button>
       <span id="status" class="status-neutral">Disconnected</span>
     </div>
   </div>
@@ -271,6 +272,30 @@
     <div class="hint">
       Для каждого входа выбери MIDI channels и OUT-порты.
       ALL означает CH=-1 и взаимоисключается с CH1–CH16.
+      Enable MIDI CC управляет остальными CC. Для CC64 и Mod Wheel действуют их собственные флажки.
+    </div>
+
+    <div class="toolbar">
+      <label class="check">
+        <input type="checkbox" id="matrixCcEnabled">
+        Enable MIDI CC
+      </label>
+      <label class="check">
+        <input type="checkbox" id="matrixSustainEnabled">
+        CC64 (Sustain)
+      </label>
+      <label class="check">
+        <input type="checkbox" id="matrixPitchBendEnabled">
+        Pitch Bend
+      </label>
+      <label class="check">
+        <input type="checkbox" id="matrixModWheelEnabled">
+        Mod Wheel (CC1)
+      </label>
+      <label class="check">
+        <input type="checkbox" id="settingsClockEnabled">
+        MIDI Clock
+      </label>
     </div>
 
     <div class="matrix-wrap">
@@ -319,12 +344,12 @@
   <section class="panel">
     <div class="section-toolbar">
       <h2>MIDI Settings</h2>
-      <span class="count">Global firmware filters</span>
     </div>
 
     <div class="hint">
-      Эти настройки применяются глобально в firmware. Изменения записываются
-      в midi_settings.json через кнопку Save.
+      Флажки CC, Sustain, Mod Wheel и Pitch Bend управляют сообщениями на выходах
+      Keyboard Split и Note Clone. У Routing Matrix свои флажки.
+      Изменения записываются в midi_settings.json через Save.
     </div>
 
     <div class="toolbar">
@@ -334,13 +359,23 @@
       </label>
 
       <label class="check">
-        <input type="checkbox" id="settingsClockEnabled">
-        Enable MIDI Clock
+        <input type="checkbox" id="settingsCcEnabled">
+        Other MIDI CC
       </label>
 
       <label class="check">
-        <input type="checkbox" id="settingsCcEnabled">
-        Enable MIDI CC
+        <input type="checkbox" id="settingsPitchBendEnabled">
+        Pitch Bend
+      </label>
+
+      <label class="check">
+        <input type="checkbox" id="settingsModWheelEnabled">
+        Mod Wheel (CC1)
+      </label>
+
+      <label class="check">
+        <input type="checkbox" id="settingsSustainEnabled">
+        Sustain (CC64)
       </label>
     </div>
   </section>
@@ -352,9 +387,8 @@
     </div>
 
     <div class="hint">
-      Совпавшее правило передаёт только Note On/Note Off на выбранный OUT
-      и список выходных MIDI channels. CC, Pitch Bend и Aftertouch для этого
-      input/channel блокируются. Firmware использует первое совпавшее правило.
+      Первое совпавшее правило отправляет ноты на выбранные выход и каналы.
+      Передача CC и Pitch Bend на эти каналы задаётся в MIDI Settings.
       Глобальное включение Note Clone находится в MIDI Settings.
     </div>
 
@@ -401,6 +435,8 @@ const el = (id) => document.getElementById(id);
 
 const state = {
   port: null,
+  enteringBootsel: false,
+  bootselOutput: "",
   reader: null,
   writer: null,
   readTask: null,
@@ -422,7 +458,8 @@ function setStatus(message, kind = "neutral") {
 function setConnectedUI(connected) {
   state.connected = connected;
 
-  el("btnConnect").disabled = connected;
+  el("btnConnect").disabled = connected || state.enteringBootsel;
+  el("btnBootsel").disabled = !connected;
   el("btnDisconnect").disabled = !connected;
   el("btnLoad").disabled = !connected;
   el("btnSave").disabled = !connected;
@@ -984,6 +1021,13 @@ function defaultMidiSettings() {
     version: 1,
     clock_enabled: true,
     cc_enabled: true,
+    matrix_cc_enabled: true,
+    matrix_sustain_enabled: true,
+    matrix_pitch_bend_enabled: true,
+    matrix_mod_wheel_enabled: true,
+    pitch_bend_enabled: true,
+    mod_wheel_enabled: true,
+    sustain_enabled: true,
     note_clone_enabled: true
   };
 }
@@ -997,6 +1041,13 @@ function sanitizeMidiSettings(settings) {
     version: 1,
     clock_enabled: settings.clock_enabled !== false,
     cc_enabled: settings.cc_enabled !== false,
+    matrix_cc_enabled: settings.matrix_cc_enabled !== false,
+    matrix_sustain_enabled: settings.matrix_sustain_enabled !== false,
+    matrix_pitch_bend_enabled: settings.matrix_pitch_bend_enabled !== false,
+    matrix_mod_wheel_enabled: settings.matrix_mod_wheel_enabled !== false,
+    sustain_enabled: settings.sustain_enabled !== false,
+    mod_wheel_enabled: settings.mod_wheel_enabled !== false,
+    pitch_bend_enabled: settings.pitch_bend_enabled !== false,
     note_clone_enabled: settings.note_clone_enabled !== false
   };
 }
@@ -1013,6 +1064,13 @@ function applyMidiSettings(settings) {
 
   el("settingsCcEnabled").checked =
     normalized.cc_enabled;
+  el("matrixCcEnabled").checked = normalized.matrix_cc_enabled;
+  el("matrixSustainEnabled").checked = normalized.matrix_sustain_enabled;
+  el("matrixPitchBendEnabled").checked = normalized.matrix_pitch_bend_enabled;
+  el("matrixModWheelEnabled").checked = normalized.matrix_mod_wheel_enabled;
+  el("settingsPitchBendEnabled").checked = normalized.pitch_bend_enabled;
+  el("settingsModWheelEnabled").checked = normalized.mod_wheel_enabled;
+  el("settingsSustainEnabled").checked = normalized.sustain_enabled;
 }
 
 function collectMidiSettings() {
@@ -1020,6 +1078,13 @@ function collectMidiSettings() {
     version: 1,
     clock_enabled: !!el("settingsClockEnabled").checked,
     cc_enabled: !!el("settingsCcEnabled").checked,
+    matrix_cc_enabled: !!el("matrixCcEnabled").checked,
+    matrix_sustain_enabled: !!el("matrixSustainEnabled").checked,
+    matrix_pitch_bend_enabled: !!el("matrixPitchBendEnabled").checked,
+    matrix_mod_wheel_enabled: !!el("matrixModWheelEnabled").checked,
+    sustain_enabled: !!el("settingsSustainEnabled").checked,
+    mod_wheel_enabled: !!el("settingsModWheelEnabled").checked,
+    pitch_bend_enabled: !!el("settingsPitchBendEnabled").checked,
     note_clone_enabled: !!el("settingsNoteCloneEnabled").checked
   };
 }
@@ -1217,9 +1282,12 @@ async function readLoop() {
       }
 
       if (result.value) {
-        state.rxBuf += decoder.decode(result.value, {
-          stream: true
-        });
+        const text = decoder.decode(result.value, { stream: true });
+        if (state.enteringBootsel) {
+          state.bootselOutput = (state.bootselOutput + text).slice(-4096);
+          continue;
+        }
+        state.rxBuf += text;
 
         let index;
 
@@ -1234,7 +1302,7 @@ async function readLoop() {
       }
     }
   } catch (error) {
-    if (state.connected) {
+    if (state.connected && !state.enteringBootsel) {
       setStatus("Serial read failed: " + error.message, "error");
     }
   }
@@ -1275,6 +1343,63 @@ function readLine(timeoutMs = 5000) {
 
     state.pending.push(item);
   });
+}
+
+async function enterBootsel() {
+  const writer = state.writer;
+  if (!writer || state.pending.length) {
+    throw new Error("Дождитесь завершения обмена с роутером.");
+  }
+
+  state.enteringBootsel = true;
+  state.bootselOutput = "";
+  setConnectedUI(false);
+  setStatus("Перевод в BOOTSEL…");
+  const encoder = new TextEncoder();
+  const write = (text) => writer.write(encoder.encode(text));
+
+  try {
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await write("\r\x03\x03");
+    await delay(400);
+    await write("\r\x01");
+
+    const deadline = Date.now() + 3000;
+    while (!state.bootselOutput.includes("raw REPL; CTRL-B to exit")) {
+      if (Date.now() >= deadline) {
+        throw new Error("MicroPython не подтвердил вход в консоль.");
+      }
+      await delay(50);
+    }
+
+    // BOOTSEL drops the CDC port as soon as the command executes.
+    const disconnected = state.readTask.then(() => true);
+    await write("import machine\nmachine.bootloader()\x04");
+    let timer;
+    try {
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), 5000);
+      });
+      if (!(await Promise.race([disconnected, timedOut]))) {
+        throw new Error("USB-порт остался подключён.");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    await disconnect();
+    setStatus("Скопируйте UF2 на диск RPI-RP2.", "ok");
+  } catch (error) {
+    try {
+      await write("\x02\x04");
+    } catch (_) {
+      // The port may already have disconnected.
+    }
+    await disconnect();
+    throw error;
+  } finally {
+    state.enteringBootsel = false;
+    setConnectedUI(false);
+  }
 }
 
 async function sendLine(text) {
@@ -1451,6 +1576,17 @@ el("btnConnect").addEventListener("click", async () => {
 
 el("btnDisconnect").addEventListener("click", async () => {
   await disconnect();
+});
+
+el("btnBootsel").addEventListener("click", async () => {
+  if (!confirm("Роутер перезагрузится в режим прошивки. Полный UF2 заменит сохранённые настройки. Продолжить?")) {
+    return;
+  }
+  try {
+    await enterBootsel();
+  } catch (error) {
+    setStatus("BOOTSEL: " + error.message + " Если появился диск RPI-RP2, скопируйте на него UF2.", "error");
+  }
 });
 
 el("btnLoad").addEventListener("click", async () => {
